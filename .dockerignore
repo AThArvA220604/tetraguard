@@ -1,0 +1,43 @@
+# Build artifacts
+node_modules
+.next
+out
+dist
+build
+
+# Dev tooling
+.git
+.gitignore
+.env
+.env.local
+.env.*.local
+*.log
+npm-debug.log*
+
+# IDE
+.vscode
+.idea
+.DS_Store
+*.swp
+
+# Sub-projects with their own builds
+backend/node_modules
+backend/dist
+ml-service/.venv
+ml-service/__pycache__
+ml-service/**/__pycache__
+ml-service/training/seed-export.json
+ml-service/.pytest_cache
+
+# Docs / non-runtime
+README.md
+docs
+*.md
+LICENSE
+
+# Test artifacts
+coverage
+.nyc_output
+
+# Docker context — don't recursively include compose files
+docker-compose*.yml

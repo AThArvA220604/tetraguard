@@ -1,0 +1,147 @@
+# Tetraguard local stack — production-shaped microservice topology.
+#
+# Services:
+#   postgres     5432   primary data store with pgcrypto + audit log partitioning
+#   redis        6379   BullMQ queue + event bus + sanctions cache
+#   ml-service   8001   Python FastAPI: Isolation Forest scoring + explanations
+#   worker       —      Node BullMQ worker: consumes scoring jobs, calls ml-service
+#   web          3000   Next.js frontend + API routes (orchestrator + SSE)
+#
+# Bring up the full stack:
+#     docker compose up -d
+#
+# Or just the bits you want:
+#     docker compose up -d postgres redis ml-service     # infra + ML only
+#     docker compose --profile dev up                    # adds dev-mode bind mounts
+#
+# Production deploys these services to AWS (RDS + ElastiCache + ECS/EKS); see
+# docs/DEPLOYMENT.md. Kafka is documented there as the next-step upgrade beyond
+# BullMQ; we don't run it locally because the platform doesn't use it yet.
+
+services:
+  # ---------------- Datastores ----------------
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: tg_postgres
+    environment:
+      POSTGRES_USER: tetraguard
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dev_password}
+      POSTGRES_DB: tetraguard
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./backend/prisma/migrations/partitions.sql:/docker-entrypoint-initdb.d/01-partitions.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tetraguard -d tetraguard"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: tg_redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  # ---------------- ML scoring ----------------
+
+  ml-service:
+    build:
+      context: ./ml-service
+      dockerfile: Dockerfile
+    container_name: tg_ml
+    ports:
+      - "8001:8001"
+    environment:
+      ML_ARTIFACT_DIR: /app/artifacts
+      ALLOWED_ORIGINS: http://web:3000,http://localhost:3000
+    # The ML service starts in "degraded" mode if no trained model is on disk.
+    # Run `npm run ml:export && npm run ml:train` before bringing the stack up
+    # to get a real model. The container otherwise serves /health (200) and
+    # /score (503), which the orchestrator handles gracefully.
+    volumes:
+      - ./ml-service/artifacts:/app/artifacts:ro
+    healthcheck:
+      # Returns 200 even when the model isn't loaded — the response body
+      # tells the orchestrator whether the model is "ok" or "degraded".
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+  # ---------------- BullMQ worker (async scoring pipeline) ----------------
+
+  worker:
+    build:
+      context: .
+      dockerfile: ./docker/worker.Dockerfile
+    container_name: tg_worker
+    environment:
+      USE_QUEUE: "true"
+      REDIS_URL: redis://redis:6379
+      ML_SERVICE_URL: http://ml-service:8001
+      ML_TIMEOUT_MS: "1500"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      NODE_ENV: production
+    depends_on:
+      redis:
+        condition: service_healthy
+      ml-service:
+        condition: service_healthy
+    restart: unless-stopped
+    # The worker logs job processing; tail with `docker compose logs -f worker`
+
+  # ---------------- Next.js web tier ----------------
+
+  web:
+    build:
+      context: .
+      dockerfile: ./docker/web.Dockerfile
+    container_name: tg_web
+    ports:
+      - "3000:3000"
+    environment:
+      # Mock vs real backend — the platform is fully usable in either mode
+      NEXT_PUBLIC_USE_MOCK_API: ${USE_MOCK_API:-true}
+      NEXT_PUBLIC_API_URL: http://localhost:4000/v1
+      # Real-time pipeline wiring
+      USE_QUEUE: "true"
+      REDIS_URL: redis://redis:6379
+      ML_SERVICE_URL: http://ml-service:8001
+      ML_TIMEOUT_MS: "1500"
+      # Auth + AI
+      JWT_SECRET: ${JWT_SECRET:-dev_secret_at_least_32_characters_long_for_local_only}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      NODE_ENV: production
+    depends_on:
+      redis:
+        condition: service_healthy
+      ml-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:3000/api/health', r => process.exit(r.statusCode === 200 ? 0 : 1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:

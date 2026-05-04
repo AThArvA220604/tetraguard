@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  frontend:
+    name: Frontend (typecheck + lint + build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Typecheck
+        run: npx tsc --noEmit
+      - name: Lint
+        run: npm run lint --if-present
+      - name: Build
+        run: npm run build
+        env:
+          # Build-time env: real secrets injected at deploy, not in CI
+          JWT_SECRET: build_only_dummy_secret_at_least_32_characters
+          NEXT_PUBLIC_USE_MOCK_DATA: "true"
+
+  backend:
+    name: Backend (typecheck + test + prisma)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci
+      - name: Generate Prisma client
+        run: npx prisma generate
+      - name: Typecheck
+        run: npx tsc --noEmit
+      - name: Run unit tests
+        run: npm test -- --passWithNoTests
+      - name: Prisma migrate dry-run
+        env:
+          DATABASE_URL: postgresql://test:test@localhost:5432/test
+        run: npx prisma migrate deploy
+
+  security:
+    name: Security scans
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run npm audit (frontend)
+        run: npm audit --audit-level=high || true
+      - name: Run npm audit (backend)
+        working-directory: backend
+        run: npm audit --audit-level=high || true
+      # In production: replace `|| true` with strict gating, add Snyk + CodeQL
+      # - uses: github/codeql-action/init@v3
+      # - uses: github/codeql-action/analyze@v3

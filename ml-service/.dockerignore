@@ -1,0 +1,13 @@
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.venv
+venv
+.env
+*.log
+tests/
+training/seed-export.json
+.git
+.gitignore
+README.md

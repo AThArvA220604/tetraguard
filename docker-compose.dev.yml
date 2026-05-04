@@ -1,0 +1,45 @@
+# Development overrides for docker-compose.
+#
+# Use with:
+#     docker compose -f docker-compose.yml -f docker-compose.dev.yml up
+#
+# Or for convenience, set COMPOSE_FILE in your shell:
+#     export COMPOSE_FILE=docker-compose.yml:docker-compose.dev.yml
+#
+# What this file changes:
+#   - web    → bind-mounts source for hot reload via `next dev`
+#   - worker → uses tsx watch mode for auto-restart on code change
+#   - ml-service → uses uvicorn --reload
+#   - debug log levels everywhere
+#
+# In production these all run from baked images. This file is not used.
+
+services:
+  web:
+    command: npm run dev
+    environment:
+      NODE_ENV: development
+      LOG_LEVEL: debug
+    volumes:
+      - .:/app
+      # Anonymous volumes preserve container's node_modules and .next
+      # (host's are skipped because the host platform/arch may differ)
+      - /app/node_modules
+      - /app/.next
+
+  worker:
+    command: npx tsx watch scripts/worker.ts
+    environment:
+      NODE_ENV: development
+      LOG_LEVEL: debug
+    volumes:
+      - .:/app
+      - /app/node_modules
+
+  ml-service:
+    # uvicorn --reload watches the mounted source and restarts on Python changes
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8001 --reload --log-level info
+    volumes:
+      - ./ml-service/app:/app/app
+      - ./ml-service/training:/app/training
+      - ./ml-service/artifacts:/app/artifacts:ro

@@ -1,0 +1,58 @@
+/**
+ * PRODUCTION SWAP — drop-in replacement for users-store.ts.
+ *
+ * To swap from the in-memory store to Postgres in production:
+ *
+ *   1. Move the current users-store.ts to users-store.memory.ts
+ *   2. Rename this file to users-store.ts
+ *   3. Set DATABASE_URL in production env
+ *
+ * No call site changes needed. The interface is identical:
+ *   findByEmail(email): Promise<SeedUser | null>
+ *   findById(id): Promise<SeedUser | null>
+ *   verifyPassword(user, password): Promise<boolean>
+ *
+ * This is the payoff for sticking to a typed adapter from day one.
+ */
+
+import bcrypt from "bcryptjs";
+import { PrismaClient } from "@prisma/client";
+import type { SeedUser } from "@/features/auth/types";
+
+const prisma = new PrismaClient();
+
+export const usersStore = {
+  async findByEmail(email: string): Promise<SeedUser | null> {
+    const user = await prisma.user.findUnique({
+      where: { email: email.toLowerCase() },
+      include: { organization: { select: { name: true } } },
+    });
+    if (!user) return null;
+    return mapToSeedUser(user);
+  },
+
+  async findById(id: string): Promise<SeedUser | null> {
+    const user = await prisma.user.findUnique({
+      where: { id },
+      include: { organization: { select: { name: true } } },
+    });
+    if (!user) return null;
+    return mapToSeedUser(user);
+  },
+
+  async verifyPassword(user: SeedUser, password: string): Promise<boolean> {
+    return bcrypt.compare(password, user.passwordHash);
+  },
+};
+
+// Type-safe shape mapper. Prisma types in, our domain type out.
+function mapToSeedUser(u: any): SeedUser {
+  return {
+    id: u.id,
+    email: u.email,
+    fullName: u.fullName,
+    passwordHash: u.passwordHash,
+    roles: u.roles,
+    organization: u.organization?.name ?? "Unknown",
+  };
+}

@@ -1,0 +1,358 @@
+// Prisma schema for Tetraguard.
+//
+// Design notes:
+// - Customer, Transaction, Alert, Case, AuditLog, Sanction* match the frontend
+//   domain types in tetraguard/types/domain.ts.
+// - `transactions` and `audit_log` are huge tables in production. The Prisma model
+//   defines logical structure; physical partitioning by `occurredAt` (monthly RANGE)
+//   is applied via raw SQL migrations. See prisma/migrations/.../partitions.sql.
+// - We keep enums in Prisma so TypeScript clients get them for free.
+// - Soft-delete is intentionally not used here; in AML you keep records forever
+//   per regulatory retention requirements.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// =========================== Enums ===========================
+
+enum UserRole {
+  analyst
+  investigator
+  mlro
+  compliance_officer
+  admin
+}
+
+enum CustomerType {
+  individual
+  business
+}
+
+enum KycStatus {
+  pending
+  in_review
+  approved
+  rejected
+  expired
+}
+
+enum RiskBand {
+  low
+  medium
+  high
+  critical
+}
+
+enum TxChannel {
+  wire
+  ach
+  card
+  crypto
+  cash
+  internal
+}
+
+enum TxType {
+  credit
+  debit
+  transfer
+}
+
+enum TxStatus {
+  cleared
+  flagged
+  blocked
+  reviewing
+}
+
+enum AlertStatus {
+  open
+  investigating
+  escalated
+  resolved
+  dismissed
+}
+
+enum CaseState {
+  new
+  investigating
+  escalated
+  pending_review
+  resolved
+  closed
+}
+
+enum CasePriority {
+  low
+  medium
+  high
+  urgent
+}
+
+// =========================== Models ===========================
+
+model Organization {
+  id           String   @id @default(uuid())
+  name         String
+  domain       String   @unique
+  region       String
+  createdAt    DateTime @default(now())
+
+  users        User[]
+  customers    Customer[]
+  apiKeys      ApiKey[]
+
+  @@map("organizations")
+}
+
+model User {
+  id             String   @id @default(uuid())
+  organizationId String
+  email          String   @unique
+  fullName       String
+  passwordHash   String
+  roles          UserRole[]
+  status         String   @default("active")
+  lastActiveAt   DateTime?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization   Organization @relation(fields: [organizationId], references: [id])
+  alertsAssigned Alert[]      @relation("AlertAssignee")
+  casesAssigned  Case[]       @relation("CaseAssignee")
+  auditEntries   AuditLog[]   @relation("AuditActor")
+
+  @@index([organizationId])
+  @@map("users")
+}
+
+model Customer {
+  id                String   @id @default(uuid())
+  organizationId    String
+  externalId        String
+  type              CustomerType
+  legalName         String
+  countryCode       String   @db.Char(2)
+  dateOfBirth       DateTime?
+  incorporationDate DateTime?
+  kycStatus         KycStatus @default(pending)
+  pepStatus         Boolean  @default(false)
+  sanctionsHit      Boolean  @default(false)
+  currentRiskScore  Decimal  @default(0) @db.Decimal(5, 2)
+  currentRiskBand   RiskBand @default(low)
+  metadata          Json     @default("{}")
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  organization      Organization @relation(fields: [organizationId], references: [id])
+  transactions      Transaction[]
+  alerts            Alert[]
+  cases             Case[]
+  riskScores        RiskScoreHistory[]
+  documents         KycDocument[]
+
+  @@unique([organizationId, externalId])
+  @@index([currentRiskBand])
+  @@index([kycStatus])
+  @@map("customers")
+}
+
+// PARTITIONED BY RANGE (occurredAt). See migrations/partitions.sql for monthly
+// partition creation. Prisma manages the parent; partitions are managed with
+// scheduled jobs (typically pg_partman in production).
+model Transaction {
+  id              String   @default(uuid())
+  customerId      String
+  counterpartyId  String?
+  counterpartyName String?
+  amount          Decimal  @db.Decimal(18, 2)
+  currency        String   @db.Char(3)
+  amountUsd       Decimal  @db.Decimal(18, 2)
+  channel         TxChannel
+  type            TxType
+  status          TxStatus @default(cleared)
+  riskScore       Decimal  @default(0) @db.Decimal(5, 2)
+  occurredAt      DateTime
+  originCountry   String?  @db.Char(2)
+  destinationCountry String? @db.Char(2)
+  flaggedReason   String?
+  rawPayload      Json     @default("{}")
+  createdAt       DateTime @default(now())
+
+  customer        Customer @relation(fields: [customerId], references: [id])
+  alerts          Alert[]
+
+  @@id([id, occurredAt])
+  @@index([customerId, occurredAt(sort: Desc)])
+  @@index([status, occurredAt(sort: Desc)])
+  @@map("transactions")
+}
+
+model RiskScoreHistory {
+  id            String   @id @default(uuid())
+  customerId    String
+  score         Decimal  @db.Decimal(5, 2)
+  band          RiskBand
+  modelVersion  String
+  features      Json
+  computedAt    DateTime @default(now())
+
+  customer      Customer @relation(fields: [customerId], references: [id])
+
+  @@index([customerId, computedAt(sort: Desc)])
+  @@map("risk_scores")
+}
+
+model Alert {
+  id              String   @id @default(uuid())
+  customerId      String
+  transactionId   String?
+  ruleId          String
+  ruleName        String
+  severity        RiskBand
+  status          AlertStatus @default(open)
+  assignedToId    String?
+  caseId          String?
+  title           String
+  description     String   @db.Text
+  evidence        Json     @default("{}")
+  evidenceCount   Int      @default(0)
+  createdAt       DateTime @default(now())
+  resolvedAt      DateTime?
+
+  customer        Customer @relation(fields: [customerId], references: [id])
+  assignedTo      User?    @relation("AlertAssignee", fields: [assignedToId], references: [id])
+  case            Case?    @relation(fields: [caseId], references: [id])
+
+  @@index([severity, createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
+  @@index([assignedToId, status])
+  @@index([caseId])
+  @@map("alerts")
+}
+
+model Case {
+  id              String   @id @default(uuid())
+  caseNumber      String   @unique
+  customerId      String
+  state           CaseState @default(new)
+  priority        CasePriority @default(medium)
+  assignedToId    String?
+  resolution      String?  @db.Text
+  sarFiled        Boolean  @default(false)
+  sarReference    String?
+  openedAt        DateTime @default(now())
+  closedAt        DateTime?
+
+  customer        Customer @relation(fields: [customerId], references: [id])
+  assignedTo      User?    @relation("CaseAssignee", fields: [assignedToId], references: [id])
+  alerts          Alert[]
+
+  @@index([state, openedAt(sort: Desc)])
+  @@index([priority, openedAt(sort: Desc)])
+  @@index([assignedToId, state])
+  @@map("cases")
+}
+
+model KycDocument {
+  id            String   @id @default(uuid())
+  customerId    String
+  kind          String
+  filename      String
+  status        String   @default("pending")
+  storageKey    String   // S3 / R2 object key, never the bytes
+  uploadedAt    DateTime @default(now())
+  verifiedAt    DateTime?
+  verifiedById  String?
+  expiresAt     DateTime?
+  rejectionReason String?
+  pageCount     Int?
+
+  customer      Customer @relation(fields: [customerId], references: [id])
+
+  @@index([customerId])
+  @@map("kyc_documents")
+}
+
+model SanctionsScreening {
+  id            String   @id @default(uuid())
+  customerId    String?
+  inputName     String
+  inputDob      String?
+  inputCountry  String?
+  inputType     String?
+  durationMs    Int
+  screenedById  String
+  screenedAt    DateTime @default(now())
+
+  matches       SanctionsMatch[]
+
+  @@index([customerId])
+  @@index([screenedAt(sort: Desc)])
+  @@map("sanctions_screenings")
+}
+
+model SanctionsMatch {
+  id              String   @id @default(uuid())
+  screeningId     String
+  list            String   // OFAC_SDN, UN_CONSOLIDATED, etc.
+  matchedName     String
+  matchScore      Decimal  @db.Decimal(5, 2)
+  aliases         String[]
+  programs        String[]
+  outcome         String   @default("pending_review")
+  reviewedById    String?
+  reviewedAt      DateTime?
+  notes           String?
+
+  screening       SanctionsScreening @relation(fields: [screeningId], references: [id])
+
+  @@index([screeningId])
+  @@map("sanctions_matches")
+}
+
+// PARTITIONED BY RANGE (occurredAt). Append-only, retain 7 years for SOX/AML.
+model AuditLog {
+  id           BigInt   @default(autoincrement())
+  occurredAt   DateTime @default(now())
+  actorId      String
+  actorRole    String
+  action       String
+  entityType   String
+  entityId     String
+  before       Json?
+  after        Json?
+  requestId    String?  @db.Uuid
+  ip           String?  @db.Inet
+
+  actor        User     @relation("AuditActor", fields: [actorId], references: [id])
+
+  @@id([id, occurredAt])
+  @@index([entityType, entityId, occurredAt(sort: Desc)])
+  @@index([actorId, occurredAt(sort: Desc)])
+  @@map("audit_log")
+}
+
+model ApiKey {
+  id              String   @id @default(uuid())
+  organizationId  String
+  name            String
+  prefix          String
+  hashedKey       String
+  scopes          String[]
+  createdById     String
+  createdAt       DateTime @default(now())
+  lastUsedAt      DateTime?
+  revokedAt       DateTime?
+
+  organization    Organization @relation(fields: [organizationId], references: [id])
+
+  @@index([organizationId])
+  @@map("api_keys")
+}
